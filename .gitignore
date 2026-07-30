@@ -185,3 +185,6 @@ infographics/
 infograficos/
 infografico/
 native/fts5_cjk/*.so
+
+# SBH (disk-pressure guard) marker file — local-only, per-checkout.
+.sbh-protect
