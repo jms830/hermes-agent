@@ -8,6 +8,7 @@ proved gone. Terminal states are immutable.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -24,6 +25,7 @@ MAX_TERMINAL_EXECUTIONS = 1000
 _TERMINAL_STATES = ("completed", "failed", "unknown")
 _lock = threading.RLock()
 _PROCESS_ID = uuid.uuid4().hex
+_log = logging.getLogger(__name__)
 
 
 def _connect() -> sqlite3.Connection:
@@ -51,7 +53,8 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
              claimed_at TEXT NOT NULL,
              started_at TEXT,
              finished_at TEXT,
-             error TEXT
+             error TEXT,
+             session_id TEXT
            )"""
     )
     conn.execute(
@@ -62,6 +65,15 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_executions_status_claimed "
         "ON executions(status, claimed_at DESC, id DESC)"
     )
+
+    # Legacy migration: earlier installs created `executions` without
+    # `session_id` (the execution↔agent-session correlation stamp — see
+    # link_execution_session()). Additive-only: no rebuild, no new index
+    # (ledger retention is 1,000 terminal rows; reads stay execution/job
+    # keyed).
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(executions)")}
+    if "session_id" not in columns:
+        conn.execute("ALTER TABLE executions ADD COLUMN session_id TEXT")
 
 
 @contextmanager
@@ -174,6 +186,42 @@ def finish_execution(
         if cur.rowcount != 1:
             return None
         _prune_unlocked(conn)
+        return _record(conn.execute(
+            "SELECT * FROM executions WHERE id=?", (execution_id,)
+        ).fetchone())
+
+
+def link_execution_session(execution_id: str, session_id: str) -> Optional[Dict[str, Any]]:
+    """Correlate an attempt with the agent session it dispatched, once.
+
+    Sets ``session_id`` only when none is yet stored or the supplied value
+    already matches the one stored (idempotent replay); a conflicting
+    second value is rejected without overwriting the first link. Claimed,
+    running, and terminal rows are all eligible — terminal immutability
+    guards ``status``/``error``, not this later correlation stamp.
+    """
+    with _transaction() as conn:
+        cur = conn.execute(
+            """UPDATE executions SET session_id=?
+               WHERE id=? AND (session_id IS NULL OR session_id=?)""",
+            (str(session_id), execution_id, str(session_id)),
+        )
+        if cur.rowcount != 1:
+            existing = conn.execute(
+                "SELECT session_id FROM executions WHERE id=?", (execution_id,)
+            ).fetchone()
+            if existing is None:
+                _log.debug(
+                    "cron execution %s absent; cannot link session %s",
+                    execution_id, session_id,
+                )
+            else:
+                _log.warning(
+                    "cron execution %s already linked to session %s; "
+                    "refusing relink to %s",
+                    execution_id, existing["session_id"], session_id,
+                )
+            return None
         return _record(conn.execute(
             "SELECT * FROM executions WHERE id=?", (execution_id,)
         ).fetchone())

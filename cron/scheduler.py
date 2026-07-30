@@ -278,7 +278,7 @@ _LEGACY_HOME_TARGET_ENV_VARS = {
 }
 
 from cron.jobs import get_due_jobs, mark_job_run, save_job_output, advance_next_run, claim_dispatch, heartbeat_run_claim
-from cron.executions import create_execution, finish_execution, mark_execution_running
+from cron.executions import create_execution, finish_execution, mark_execution_running, link_execution_session
 
 # Sentinel: when a cron agent has nothing new to report, it can start its
 # response with this marker to suppress delivery.  Output is still saved
@@ -2747,7 +2747,8 @@ def _guard_job_credential_exfil(job: dict) -> None:
 
 
 def run_job(
-    job: dict, *, defer_agent_teardown: Optional[list] = None
+    job: dict, *, defer_agent_teardown: Optional[list] = None,
+    execution_id: Optional[str] = None,
 ) -> tuple[bool, str, str, Optional[str]]:
     """
     Execute a single cron job.
@@ -2761,6 +2762,13 @@ def run_job(
     torn-down async client (defense-in-depth alongside the interpreter-shutdown
     guard). When ``None`` (the default) teardown happens inline as before, so
     every existing caller is unchanged.
+
+    ``execution_id``: the durable ledger row this run belongs to (see
+    ``cron/executions.py``). When set, the constructed cron session ID is
+    stamped onto that row via ``link_execution_session`` before agent work
+    begins, giving the ledger an exact attempt-to-session join. ``None`` is
+    a no-op — older callers and unit tests that construct ``run_job``
+    directly are unaffected.
 
     Returns:
         Tuple of (success, full_output_doc, final_response, error_message)
@@ -2999,6 +3007,13 @@ def run_job(
         return True, "", SILENT_MARKER, None
     origin = _resolve_origin(job)
     _cron_session_id = f"cron_{job_id}_{_hermes_now().strftime('%Y%m%d_%H%M%S')}"
+
+    # Stamp the durable ledger row (if any) with the session about to be
+    # dispatched, before agent work begins — the exact join that makes an
+    # attempt's session discoverable later. Absent execution_id (older call
+    # sites, unit tests) is a no-op.
+    if execution_id is not None:
+        link_execution_session(execution_id, _cron_session_id)
 
     logger.info("Running job '%s' (ID: %s)", job_name, job_id)
     logger.info("Prompt: %s", prompt[:100])
@@ -3905,7 +3920,7 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
         _deferred_agents: list = []
         try:
             success, output, final_response, error = run_job(
-                job, defer_agent_teardown=_deferred_agents
+                job, defer_agent_teardown=_deferred_agents, execution_id=execution_id,
             )
         except BaseException:
             # run_job's finally still hands back the agent when it raises; tear

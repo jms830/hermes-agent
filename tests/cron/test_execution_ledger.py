@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
 
 
 def _point_ledger(monkeypatch, tmp_path):
@@ -257,7 +258,7 @@ def test_run_one_job_records_running_then_terminal(monkeypatch):
     monkeypatch.setattr(
         scheduler,
         "run_job",
-        lambda job, *, defer_agent_teardown=None: (True, "output", "response", None),
+        lambda job, *, defer_agent_teardown=None, execution_id=None: (True, "output", "response", None),
     )
     monkeypatch.setattr(scheduler, "save_job_output", lambda *_args: None)
     monkeypatch.setattr(scheduler, "_deliver_result", lambda *_args, **_kwargs: None)
@@ -439,3 +440,271 @@ def test_job_listing_exposes_latest_execution(monkeypatch, tmp_path):
     listed = jobs.list_jobs(include_disabled=True)
     assert listed[0]["latest_execution"]["id"] == record["id"]
     assert listed[0]["latest_execution"]["status"] == "running"
+
+
+def test_legacy_schema_migration_preserves_existing_row(monkeypatch, tmp_path):
+    """A pre-upgrade executions.db (no session_id column) gains the column
+    without losing its existing row, the first time the ledger is touched."""
+    executions = _point_ledger(monkeypatch, tmp_path)
+    executions.EXECUTIONS_FILE.parent.mkdir(parents=True)
+    with sqlite3.connect(executions.EXECUTIONS_FILE) as conn:
+        conn.execute(
+            """CREATE TABLE executions (
+                 id TEXT PRIMARY KEY,
+                 job_id TEXT NOT NULL,
+                 source TEXT NOT NULL,
+                 process_id TEXT NOT NULL,
+                 pid INTEGER NOT NULL,
+                 process_started_at INTEGER,
+                 status TEXT NOT NULL CHECK(status IN
+                   ('claimed','running','completed','failed','unknown')),
+                 claimed_at TEXT NOT NULL,
+                 started_at TEXT,
+                 finished_at TEXT,
+                 error TEXT
+               )"""
+        )
+        conn.execute(
+            """INSERT INTO executions
+               (id, job_id, source, process_id, pid, process_started_at,
+                status, claimed_at, started_at, finished_at, error)
+               VALUES ('legacy-1', 'legacy-job', 'builtin', 'old-proc', 1, 1000,
+                       'completed', '2020-01-01T00:00:00', '2020-01-01T00:00:01',
+                       '2020-01-01T00:00:02', NULL)"""
+        )
+        conn.commit()
+
+    columns_before = {
+        row[1] for row in
+        sqlite3.connect(executions.EXECUTIONS_FILE).execute("PRAGMA table_info(executions)")
+    }
+    assert "session_id" not in columns_before
+
+    records = executions.list_executions(job_id="legacy-job")
+    assert len(records) == 1
+    assert records[0]["id"] == "legacy-1"
+    assert records[0]["session_id"] is None
+
+    columns_after = {
+        row[1] for row in
+        sqlite3.connect(executions.EXECUTIONS_FILE).execute("PRAGMA table_info(executions)")
+    }
+    assert "session_id" in columns_after
+
+
+def test_fresh_execution_has_null_session_id(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    record = executions.create_execution("fresh-job", source="builtin")
+    assert record["session_id"] is None
+    assert executions.latest_execution("fresh-job")["session_id"] is None
+
+
+def test_link_execution_session_persists_and_lists(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    record = executions.create_execution("link-job", source="builtin")
+
+    linked = executions.link_execution_session(record["id"], "session-abc")
+    assert linked["session_id"] == "session-abc"
+
+    assert executions.latest_execution("link-job")["session_id"] == "session-abc"
+    listed = executions.list_executions(job_id="link-job")
+    assert listed[0]["session_id"] == "session-abc"
+
+
+def test_link_execution_session_same_id_relink_is_idempotent(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    record = executions.create_execution("idempotent-job", source="builtin")
+
+    first = executions.link_execution_session(record["id"], "session-abc")
+    second = executions.link_execution_session(record["id"], "session-abc")
+
+    assert first["session_id"] == "session-abc"
+    assert second["session_id"] == "session-abc"
+
+
+def test_link_execution_session_conflicting_id_does_not_overwrite(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    record = executions.create_execution("conflict-job", source="builtin")
+
+    executions.link_execution_session(record["id"], "session-first")
+    result = executions.link_execution_session(record["id"], "session-second")
+
+    assert result is None
+    assert executions.latest_execution("conflict-job")["session_id"] == "session-first"
+
+
+def test_link_execution_session_missing_execution_returns_none(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    assert executions.link_execution_session("does-not-exist", "session-x") is None
+
+
+def test_recovery_preserves_null_or_exact_session_link(monkeypatch, tmp_path):
+    """restart recovery only classifies status; it must neither invent a
+    session link nor clear one that was already recorded exactly."""
+    executions = _point_ledger(monkeypatch, tmp_path)
+    unlinked = executions.create_execution("no-link-job", source="builtin")
+    linked = executions.create_execution("linked-job", source="builtin")
+    executions.link_execution_session(linked["id"], "session-exact")
+
+    with sqlite3.connect(executions.EXECUTIONS_FILE) as conn:
+        conn.execute(
+            "UPDATE executions SET process_id=?, process_started_at=? WHERE id IN (?, ?)",
+            ("stale-owner", -1, unlinked["id"], linked["id"]),
+        )
+
+    assert executions.recover_interrupted_executions() == 2
+
+    recovered_unlinked = executions.latest_execution("no-link-job")
+    assert recovered_unlinked["status"] == "unknown"
+    assert recovered_unlinked["session_id"] is None
+
+    recovered_linked = executions.latest_execution("linked-job")
+    assert recovered_linked["status"] == "unknown"
+    assert recovered_linked["session_id"] == "session-exact"
+
+
+def test_run_one_job_passes_execution_id_into_run_job(monkeypatch):
+    """run_one_job must hand its (already-claimed) execution_id to run_job
+    so run_job can stamp the ledger with the session it constructs."""
+    import cron.scheduler as scheduler
+
+    captured = {}
+    monkeypatch.setattr(
+        scheduler, "mark_execution_running", lambda _execution_id: None, raising=False,
+    )
+    monkeypatch.setattr(
+        scheduler, "finish_execution", lambda *_args, **_kwargs: None, raising=False,
+    )
+    monkeypatch.setattr(scheduler, "claim_dispatch", lambda _job_id: True)
+
+    def fake_run_job(job, *, defer_agent_teardown=None, execution_id=None):
+        captured["execution_id"] = execution_id
+        return True, "output", "response", None
+
+    monkeypatch.setattr(scheduler, "run_job", fake_run_job)
+    monkeypatch.setattr(scheduler, "save_job_output", lambda *_args: None)
+    monkeypatch.setattr(scheduler, "_deliver_result", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(scheduler, "mark_job_run", lambda *_args, **_kwargs: None)
+
+    assert scheduler.run_one_job({"id": "job-wire", "execution_id": "exec-wire"}) is True
+    assert captured["execution_id"] == "exec-wire"
+
+
+def _patch_run_job_agent_dependencies(monkeypatch, scheduler, tmp_path):
+    """Shared plumbing mocks so run_job's default (LLM) path can execute to
+    completion against a fake agent — no real model, no real session store,
+    no real provider resolution. Mirrors tests/cron/test_scheduler.py's
+    proven run_job() harness (module-qualified patch targets, not the
+    late-import local names)."""
+    monkeypatch.setattr(scheduler, "_hermes_home", tmp_path)
+    monkeypatch.setattr(scheduler, "_resolve_origin", lambda _job: None)
+    monkeypatch.setattr("hermes_state.SessionDB", lambda *_a, **_k: MagicMock())
+    monkeypatch.setattr(
+        "hermes_cli.env_loader.load_hermes_dotenv", lambda **_k: None, raising=False,
+    )
+    monkeypatch.setattr(
+        "hermes_cli.env_loader.reset_secret_source_cache", lambda: None, raising=False,
+    )
+    monkeypatch.setattr(
+        "hermes_cli.runtime_provider.resolve_runtime_provider",
+        lambda **_k: {
+            "api_key": "***",
+            "base_url": "https://example.invalid/v1",
+            "provider": "openrouter",
+            "api_mode": "chat_completions",
+        },
+    )
+
+
+def test_run_job_stamps_execution_session_on_success(monkeypatch, tmp_path):
+    import cron.scheduler as scheduler
+
+    executions = _point_ledger(monkeypatch, tmp_path)
+    job = {"id": "session-success-job", "name": "ok", "prompt": "hello"}
+    execution = executions.create_execution(job["id"], source="direct")
+
+    _patch_run_job_agent_dependencies(monkeypatch, scheduler, tmp_path)
+    mock_agent = MagicMock()
+    mock_agent.run_conversation.return_value = {
+        "final_response": "all good",
+        "completed": True,
+    }
+    monkeypatch.setattr("run_agent.AIAgent", MagicMock(return_value=mock_agent))
+
+    success, _output, final_response, _error = scheduler.run_job(
+        job, execution_id=execution["id"]
+    )
+
+    assert success is True
+    assert final_response == "all good"
+    row = executions.latest_execution(job["id"])
+    assert row["session_id"] is not None
+    assert row["session_id"].startswith(f"cron_{job['id']}_")
+
+
+def test_run_job_stamps_execution_session_on_failure(monkeypatch, tmp_path):
+    import cron.scheduler as scheduler
+
+    executions = _point_ledger(monkeypatch, tmp_path)
+    job = {"id": "session-fail-job", "name": "bad", "prompt": "do something"}
+    execution = executions.create_execution(job["id"], source="direct")
+
+    _patch_run_job_agent_dependencies(monkeypatch, scheduler, tmp_path)
+    mock_agent = MagicMock()
+    mock_agent.run_conversation.return_value = {
+        "final_response": "API call failed after 3 retries: Request timed out.",
+        "failed": True,
+        "completed": False,
+        "error": "API call failed after 3 retries: Request timed out.",
+    }
+    monkeypatch.setattr("run_agent.AIAgent", MagicMock(return_value=mock_agent))
+
+    success, _output, _final_response, error = scheduler.run_job(
+        job, execution_id=execution["id"]
+    )
+
+    assert success is False
+    assert error is not None and "API call failed" in error
+    row = executions.latest_execution(job["id"])
+    assert row["session_id"] is not None
+    assert row["session_id"].startswith(f"cron_{job['id']}_")
+
+
+def test_run_job_no_agent_missing_script_leaves_session_null(monkeypatch, tmp_path):
+    """The no_agent short-circuit returns before a cron session is ever
+    constructed, so a durable execution row it's given stays unlinked."""
+    import cron.scheduler as scheduler
+
+    executions = _point_ledger(monkeypatch, tmp_path)
+    job = {"id": "no-agent-job", "no_agent": True}
+    execution = executions.create_execution(job["id"], source="direct")
+
+    success, _doc, _output, error = scheduler.run_job(job, execution_id=execution["id"])
+
+    assert success is False
+    assert error is not None and "no script is set" in error
+    assert executions.latest_execution(job["id"])["session_id"] is None
+
+
+def test_run_job_prompt_blocked_leaves_session_null(monkeypatch, tmp_path):
+    """A prompt the injection scanner refuses never reaches session
+    construction, so the ledger row it's given stays unlinked."""
+    import cron.scheduler as scheduler
+
+    executions = _point_ledger(monkeypatch, tmp_path)
+    job = {"id": "blocked-job", "name": "blocked", "prompt": "innocuous"}
+    execution = executions.create_execution(job["id"], source="direct")
+
+    monkeypatch.setattr(scheduler, "_hermes_home", tmp_path)
+    monkeypatch.setattr("hermes_state.SessionDB", lambda *_a, **_k: MagicMock())
+
+    def _raise_blocked(*_args, **_kwargs):
+        raise scheduler.CronPromptInjectionBlocked("simulated block")
+
+    monkeypatch.setattr(scheduler, "_build_job_prompt", _raise_blocked)
+
+    success, _doc, _final, error = scheduler.run_job(job, execution_id=execution["id"])
+
+    assert success is False
+    assert error is not None and "simulated block" in error
+    assert executions.latest_execution(job["id"])["session_id"] is None

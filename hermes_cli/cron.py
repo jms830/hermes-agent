@@ -208,6 +208,7 @@ def cron_runs(job_id: Optional[str] = None, limit: int = 20):
         print(
             f"{record.get('id', '?')}  {record.get('status', '?'):<9}  "
             f"job={record.get('job_id', '?')}  source={record.get('source', '?')}  "
+            f"session={record.get('session_id') or '-'}  "
             f"{record.get('claimed_at', '?')}"
         )
         if record.get("error"):
