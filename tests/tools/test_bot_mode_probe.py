@@ -94,6 +94,59 @@ def test_roster_lines_carry_roles(tmp_path):
     assert "Deep research and literature review" in section
 
 
+def test_roster_skips_deleted_tombstone_dir(tmp_path):
+    """profiles/.deleted is bookkeeping, not a profile — must never surface as @.deleted."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    _make_bot_profile(home, "coder", managed=True)
+    (home / "profiles" / ".deleted").mkdir(parents=True)
+
+    names = [name for name, _dir in bot_mode_probe._roster(home)]
+    assert names == ["default", "coder"]
+
+    section = bot_mode_probe.get_bot_mode_protocol_section(home)
+    assert "@.deleted" not in section
+
+
+def test_roster_skips_invalid_profile_dirs(tmp_path):
+    """A stray non-profile directory under profiles/ (bad id, leading dot, reserved id) is not a teammate."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    _make_bot_profile(home, "coder", managed=True)
+    (home / "profiles" / "Bad-Name").mkdir(parents=True)  # uppercase fails _PROFILE_ID_RE
+    (home / "profiles" / ".hidden").mkdir(parents=True)  # leading dot
+    (home / "profiles" / "default").mkdir(parents=True)  # reserved id, would collide with home
+
+    names = [name for name, _dir in bot_mode_probe._roster(home)]
+    assert names == ["default", "coder"]
+
+
+def test_roster_skips_live_tombstoned_profile(tmp_path):
+    """A profile marked deleted (profiles/.deleted/<name> marker) but not yet reaped is excluded."""
+    from hermes_constants import mark_named_profile_deleted
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    _make_bot_profile(home, "coder", managed=True)
+    gone_dir = _make_bot_profile(home, "gone", managed=True)
+    mark_named_profile_deleted(gone_dir)
+
+    names = [name for name, _dir in bot_mode_probe._roster(home)]
+    assert names == ["default", "coder"]
+
+    section = bot_mode_probe.get_bot_mode_protocol_section(home)
+    assert "@gone" not in section
+    assert "@coder" in section
+
+
+def test_profile_id_regex_matches_canonical():
+    """_PROFILE_ID_RE is duplicated from hermes_cli.profiles (avoids dragging archive/skill-copy
+    machinery into every prompt build) — this pins the copy so it can't silently drift from canon."""
+    from hermes_cli.profiles import _PROFILE_ID_RE as canonical
+
+    assert bot_mode_probe._PROFILE_ID_RE.pattern == canonical.pattern
+
+
 def test_soul_legacy_protocol_no_longer_suppresses_live_section(tmp_path):
     """Plugin-era SOUL append is stripped at load time; the live roster is the only copy."""
     home = tmp_path / ".hermes"

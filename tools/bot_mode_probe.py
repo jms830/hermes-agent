@@ -69,10 +69,35 @@ def _handle(name: str) -> str:
     return "hermes" if name == "default" else name
 
 
+# Mirrors hermes_cli.profiles._PROFILE_ID_RE / _iter_named_profile_dirs' canonical semantics.
+# Duplicated (not imported) because this probe runs on every prompt build and must stay a
+# cheap, root-agnostic stdlib-only check — hermes_cli.profiles pulls in archive/skill-copy
+# machinery this probe has no business loading just to list a directory.
+_PROFILE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
 def _roster(root: Path) -> list[tuple[str, Path]]:
-    """(name, dir) for the default profile + every named profile, sorted."""
+    """(name, dir) for the default profile + every live named profile, sorted.
+
+    A "named profile" dir must have a valid profile id (excludes the ``.deleted`` tombstone
+    dir itself and any other non-profile directory under ``profiles/``) and must not itself be
+    tombstoned (``profiles/.deleted/<name>`` marker — a profile can be marked deleted while its
+    directory still exists, pending cleanup).
+    """
+    from hermes_constants import named_profile_is_deleted
+
     profiles = root / "profiles"
-    named = _swallow(lambda: [(c.name, c) for c in sorted(profiles.iterdir()) if c.is_dir()] if profiles.is_dir() else [], [])
+
+    def _list_named() -> list[tuple[str, Path]]:
+        if not profiles.is_dir():
+            return []
+        return [
+            (c.name, c) for c in sorted(profiles.iterdir())
+            if c.is_dir() and c.name != "default" and _PROFILE_ID_RE.match(c.name)
+            and not named_profile_is_deleted(c)
+        ]
+
+    named = _swallow(_list_named, [])
     return [("default", root), *named]
 
 
